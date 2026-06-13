@@ -1,14 +1,16 @@
 from flask import Flask, render_template, request, send_file, send_from_directory
-# from pdfminer.high_level import extract_text
 import fitz
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
 import csv
 from enhanced_extraction import EnhancedResumeExtractor
 import os
 from flask.cli import load_dotenv
 
+# --- NEW IMPORTS FOR SEMANTIC SEARCH ---
+from sentence_transformers import SentenceTransformer, util
+import torch
+
 import nltk
+
 nltk.download('stopwords', download_dir='./nltk_data')
 
 load_dotenv()
@@ -19,14 +21,11 @@ app.config['SECRET_KEY'] = os.environ.get('FLASK_SECRET_KEY')
 # Initialize the enhanced extractor
 extractor = EnhancedResumeExtractor()
 
+# --- LOAD LONG-CONTEXT EMBEDDING MODEL GLOBALLY ---
+# Loading it here ensures it only loads once when the server starts, not on every request.
+print("Loading semantic embedding model... This might take a minute on the first run.")
+embedding_model = SentenceTransformer('jinaai/jina-embeddings-v2-base-en', trust_remote_code=True)
 
-# def extract_text_from_pdf(pdf_path):
-#     try:
-#         text = extract_text(pdf_path)
-#         return text
-#     except Exception as e:
-#         print(f"[PDF Error] {e}")
-#         return ""
 
 def extract_text_from_pdf(pdf_path):
     try:
@@ -38,36 +37,6 @@ def extract_text_from_pdf(pdf_path):
     except Exception as e:
         print(f"[PyMuPDF Error] {e}")
         return ""
-
-def enhanced_similarity_scoring(job_description, resume_text, skills_weight=0.3):
-
-    # Enhanced similarity scoring considering multiple factors
-
-    # Basic TF-IDF similarity
-    tfidf_vectorizer = TfidfVectorizer(stop_words='english', max_features=5000)
-
-    # Fit on both job description and resume
-    corpus = [job_description, resume_text]
-    tfidf_matrix = tfidf_vectorizer.fit_transform(corpus)
-
-    # Calculate cosine similarity
-    basic_similarity = cosine_similarity(tfidf_matrix[0:1], tfidf_matrix[1:2])[0][0]
-
-    # Extract skills from both
-    job_skills = extractor.extract_skills(job_description)
-    resume_skills = extractor.extract_skills(resume_text)
-
-    # Skills matching score
-    if job_skills:
-        matching_skills = set(job_skills) & set(resume_skills)
-        skills_score = len(matching_skills) / len(set(job_skills))
-    else:
-        skills_score = 0
-
-    # Combined score
-    final_score = (1 - skills_weight) * basic_similarity + skills_weight * skills_score
-
-    return final_score * 100, len(matching_skills), len(set(job_skills))
 
 
 @app.route('/', methods=['GET', 'POST'])
@@ -85,6 +54,7 @@ def index():
         scanned_resumes = []
         processing_errors = []
 
+        # 1. PARSE ALL RESUMES
         for resume_file in resume_files:
             try:
                 filename = resume_file.filename
@@ -118,26 +88,57 @@ def index():
             except Exception as e:
                 processing_errors.append(f"Error processing {filename}: {str(e)}")
 
-        # Enhanced ranking
+        # --- 2. ENHANCED BULK SEMANTIC RANKING ---
         ranked_resumes = []
-        for resume_data in scanned_resumes:
-            similarity_score, matching_skills, total_job_skills = enhanced_similarity_scoring(
-                job_description, resume_data['resume_text']
-            )
 
-            ranked_resumes.append({
-                'name': resume_data['name'],
-                'email': resume_data['email'],
-                'phone': resume_data['phone'],
-                'similarity_score': round(similarity_score, 2),
-                'matching_skills': matching_skills,
-                'total_job_skills': total_job_skills,
-                'skills_match_rate': round((matching_skills / total_job_skills * 100) if total_job_skills > 0 else 0,
-                                           1),
-                'experience_years': resume_data['experience_years'],
-                'top_skills': resume_data['skills'][:10],  # Top 10 skills
-                'filename': resume_data['filename']  # Add filename for PDF viewing
-            })
+        if scanned_resumes:
+            # Encode the Job Description EXACTLY ONCE
+            jd_embedding = embedding_model.encode(job_description, convert_to_tensor=True)
+
+            # Extract all resume texts into a single list for batch processing
+            all_resume_texts = [data['resume_text'] for data in scanned_resumes]
+
+            # Encode all resumes IN BULK (Significantly faster for multiple files)
+            print(f"Batch processing {len(all_resume_texts)} resumes...")
+            resume_embeddings = embedding_model.encode(
+                all_resume_texts,
+                batch_size=4,
+                convert_to_tensor=True,
+                show_progress_bar=True
+            )
+            # Calculate cosine similarity for all resumes against the JD simultaneously
+            cosine_scores = util.cos_sim(jd_embedding, resume_embeddings)[0]
+
+            # Extract JD skills once for hard-skill matching
+            job_skills = extractor.extract_skills(job_description)
+            total_job_skills = len(set(job_skills))
+
+            for i, resume_data in enumerate(scanned_resumes):
+                # Get the semantic score from our batch calculation
+                semantic_similarity = max(0.0, cosine_scores[i].item())
+
+                # Hard-skill exact matching
+                resume_skills = resume_data['skills']
+                matching_skills = set(job_skills) & set(resume_skills) if job_skills else set()
+                skills_score = len(matching_skills) / total_job_skills if total_job_skills > 0 else 0
+
+                # Combine scores (70% Semantic Meaning, 30% Exact Skill Match)
+                skills_weight = 0.3
+                final_score = ((1 - skills_weight) * semantic_similarity) + (skills_weight * skills_score)
+
+                ranked_resumes.append({
+                    'name': resume_data['name'],
+                    'email': resume_data['email'],
+                    'phone': resume_data['phone'],
+                    'similarity_score': round(final_score * 100, 2),
+                    'matching_skills': len(matching_skills),
+                    'total_job_skills': total_job_skills,
+                    'skills_match_rate': round(
+                        (len(matching_skills) / total_job_skills * 100) if total_job_skills > 0 else 0, 1),
+                    'experience_years': resume_data['experience_years'],
+                    'top_skills': resume_data['skills'][:10],  # Top 10 skills
+                    'filename': resume_data['filename']  # Add filename for PDF viewing
+                })
 
         # Sort by similarity score
         ranked_resumes.sort(key=lambda x: x['similarity_score'], reverse=True)
@@ -172,7 +173,6 @@ def download_csv():
 # Route to serve and display PDF resumes directly in the browser
 @app.route('/view_resume/<filename>')
 def view_resume(filename):
-
     try:
         # Security check - ensure filename doesn't contain path traversal
         if '..' in filename or filename.startswith('/'):
