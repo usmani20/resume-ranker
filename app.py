@@ -1,17 +1,15 @@
 from flask import Flask, render_template, request, send_file, send_from_directory
-import fitz
+import fitz #import name for PyMuPDF
 import csv
 from enhanced_extraction import EnhancedResumeExtractor
 import os
 from flask.cli import load_dotenv
 
-# --- NEW IMPORTS FOR SEMANTIC SEARCH ---
+#The Deep Learning & AI Core:
 from sentence_transformers import SentenceTransformer, util
 import torch
+import multiprocessing
 
-import nltk
-
-nltk.download('stopwords', download_dir='./nltk_data')
 
 load_dotenv()
 
@@ -22,10 +20,24 @@ app.config['SECRET_KEY'] = os.environ.get('FLASK_SECRET_KEY')
 extractor = EnhancedResumeExtractor()
 
 # --- LOAD LONG-CONTEXT EMBEDDING MODEL GLOBALLY ---
-# Loading it here ensures it only loads once when the server starts, not on every request.
-print("Loading semantic embedding model... This might take a minute on the first run.")
-embedding_model = SentenceTransformer('jinaai/jina-embeddings-v2-base-en', trust_remote_code=True)
+# 1. Optimize CPU threads so PyTorch doesn't choke the Flask server
+optimal_threads = max(1, multiprocessing.cpu_count() // 2)
+torch.set_num_threads(optimal_threads)
 
+# 2. Detect hardware acceleration automatically
+device = 'cuda' if torch.cuda.is_available() else 'cpu'
+print(f"🚀 Initializing AI engine on: {device.upper()} with {optimal_threads} threads")
+
+# 3. Swap to the "small" model for 3x faster inference
+print("Loading semantic embedding model (Optimized version)...")
+embedding_model = SentenceTransformer(
+    'jinaai/jina-embeddings-v2-small-en',
+    trust_remote_code=True,
+    device=device
+)
+
+# Hard-cap the token limit to prevent Out-Of-Memory (OOM) crashes
+embedding_model.max_seq_length = 2048
 
 def extract_text_from_pdf(pdf_path):
     try:
@@ -102,7 +114,7 @@ def index():
             print(f"Batch processing {len(all_resume_texts)} resumes...")
             resume_embeddings = embedding_model.encode(
                 all_resume_texts,
-                batch_size=4,
+                batch_size=2,
                 convert_to_tensor=True,
                 show_progress_bar=True
             )
